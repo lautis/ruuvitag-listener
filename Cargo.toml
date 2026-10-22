@@ -1,6 +1,6 @@
 [package]
 name = "ruuvitag-listener"
-description = "Print RuuviTag measurements in Telegraf compatible format"
+description = "Listen to RuuviTag and Ruuvi Air sensor measurements over Bluetooth LE and output them as InfluxDB line protocol, JSON Lines, or CSV."
 version = "0.9.0-pre"
 license = "MIT"
 authors = ["Ville Lautanala <lautis@gmail.com>"]
