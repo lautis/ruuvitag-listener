@@ -42,7 +42,7 @@ pub(crate) fn format_timestamp_rfc3339(timestamp: SystemTime) -> String {
     // Conversion fails only for clocks beyond jiff's ±9999 year range;
     // clamp those to the epoch as well.
     let ts = Timestamp::from_nanosecond(dur.as_nanos() as i128).unwrap_or(Timestamp::UNIX_EPOCH);
-    let dt = ts.to_zoned(TimeZone::UTC).datetime();
+    let dt = ts.to_zoned_datetime(TimeZone::UTC).datetime();
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z",
         dt.year(),
