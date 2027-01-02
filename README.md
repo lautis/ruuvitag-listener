@@ -213,6 +213,17 @@ sudo systemctl stop bluetooth  # Stop BlueZ first
 sudo hciconfig hci0 up         # Bring up the adapter
 ```
 
+### HCI backend: Command Disallowed (0x0c)
+
+`error: Bluetooth error: HCI command 0x200c failed with status 0x0c` (or
+`0x2042` when using extended scanning) means the controller refused
+`LE Set Scan Enable`. The LE scan is shared by everything using the adapter, so
+another `ruuvitag-listener`, `bluetoothd`, or another Bluetooth tool can change
+the scan state while startup is configuring it. The HCI backend retries the
+disable/parameters/enable sequence briefly on `0x0c` to ride out this
+contention, but for reliable operation make sure only one process controls the
+adapter (e.g. stop `bluetoothd` when using `--backend hci`).
+
 ## Development
 
 Use [cargo](https://doc.rust-lang.org/stable/cargo/) to build the project to target/debug directory:

@@ -64,6 +64,7 @@ impl HciSocket {
     /// as an error, so callers can decide which status codes are acceptable.
     fn command(&self, ogf: u16, ocf: u16, params: &[u8]) -> Result<(u8, Vec<u8>), ScanError> {
         let packet = hci_command_packet(ogf, ocf, params);
+        drain_pending_packets(&self.fd)?;
         send_hci_command(&self.fd, &packet)?;
 
         let event = read_command_complete(&self.fd, hci_opcode(ogf, ocf))?;
@@ -78,13 +79,18 @@ impl HciSocket {
     /// Send an HCI command and require a success status.
     ///
     /// Returns the full Command Complete event for reading return parameters.
-    fn command_checked(&self, ogf: u16, ocf: u16, params: &[u8]) -> Result<Vec<u8>, ScanError> {
+    fn command_checked(
+        &self,
+        ogf: u16,
+        ocf: u16,
+        params: &[u8],
+    ) -> Result<Vec<u8>, CommandFailure> {
         let opcode = hci_opcode(ogf, ocf);
-        let (status, event) = self.command(ogf, ocf, params)?;
+        let (status, event) = self
+            .command(ogf, ocf, params)
+            .map_err(CommandFailure::Transport)?;
         if status != 0 {
-            return Err(ScanError::Bluetooth(format!(
-                "HCI command {opcode:#06x} failed with status {status:#04x}"
-            )));
+            return Err(CommandFailure::Status { opcode, status });
         }
         Ok(event)
     }
@@ -267,6 +273,31 @@ pub(crate) fn read_packet(fd: &impl AsRawFd, buf: &mut [u8]) -> io::Result<usize
     }
 }
 
+/// Drain any packets already buffered in a non-blocking socket.
+///
+/// HCI command sockets receive `Command Complete` events for *all* commands on
+/// the controller, so stale responses from other processes can accumulate while
+/// the socket sits idle (for example during retry backoff). Discarding them
+/// before sending a new command prevents reading a stale same-opcode response.
+fn drain_pending_packets(fd: &impl AsRawFd) -> Result<(), ScanError> {
+    let mut buf = [0u8; HCI_EVENT_BUF_SIZE];
+    loop {
+        match read_packet(fd, &mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {
+                // Discard buffered packet and keep draining.
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(ScanError::Bluetooth(format!(
+                    "Failed to drain stale HCI packets: {err}"
+                )));
+            }
+        }
+    }
+}
+
 /// Wait for the Command Complete event matching `expected_opcode`.
 ///
 /// The command socket is non-blocking, so we `poll(2)` for readiness and read
@@ -331,7 +362,9 @@ fn read_command_complete(fd: &impl AsRawFd, expected_opcode: u16) -> Result<Vec<
 /// Extended Advertising Reports once extended scanning is enabled, so we must
 /// drive it with the extended scan commands instead of the legacy ones.
 fn controller_supports_extended_scan(fd: &HciSocket) -> Result<bool, ScanError> {
-    let event = fd.command_checked(OGF_LE_CTL, OCF_LE_READ_LOCAL_SUPPORTED_FEATURES, &[])?;
+    let event = fd
+        .command_checked(OGF_LE_CTL, OCF_LE_READ_LOCAL_SUPPORTED_FEATURES, &[])
+        .map_err(CommandFailure::into_scan_error)?;
 
     // Return params after status (byte 6) are the 8-byte LE features bitmap.
     let features_start = 7;
@@ -422,6 +455,41 @@ impl ScanMode {
     }
 }
 
+/// A failure while configuring LE scanning.
+///
+/// Controller status rejections are separated from socket/timeout errors so
+/// [`configure_scan`] can retry only contention-related statuses without
+/// masking transport problems.
+enum CommandFailure {
+    Status { opcode: u16, status: u8 },
+    Transport(ScanError),
+}
+
+impl CommandFailure {
+    fn into_scan_error(self) -> ScanError {
+        match self {
+            Self::Status { opcode, status } => ScanError::Bluetooth(format!(
+                "HCI command {opcode:#06x} failed with status {status:#04x}"
+            )),
+            Self::Transport(err) => err,
+        }
+    }
+
+    /// Whether the controller rejected the command because another agent
+    /// (bluetoothd or another raw-socket scanner) changed the adapter state.
+    fn is_contention_rejection(&self) -> bool {
+        matches!(
+            self,
+            Self::Status {
+                status: HCI_ERR_COMMAND_DISALLOWED,
+                ..
+            }
+        )
+    }
+}
+
+const MAX_SCAN_CONFIGURE_ATTEMPTS: usize = 4;
+
 /// Disable any active scan, set scan parameters, then enable scanning.
 ///
 /// The initial disable is required because setting scan parameters is rejected
@@ -429,12 +497,49 @@ impl ScanMode {
 /// a discovery). Disabling an already-disabled scan is a no-op that some
 /// controllers reject with "Command Disallowed" (e.g. Broadcom BCM43455); the
 /// disable path tolerates that status (see [`scan_enable_status_ok`]).
+///
+/// The sequence is retried on `Command Disallowed` (0x0c) because raw HCI
+/// commands are not serialized across processes: another scanner or bluetoothd
+/// can toggle scan state between our disable/params/enable steps, which makes
+/// either the parameter update or the enable fail spuriously (e.g. two
+/// listeners starting together on a controller that rejects enabling an
+/// already-enabled scan). Repeating the whole sequence re-establishes a
+/// consistent state.
 fn configure_scan(fd: &HciSocket, mode: ScanMode) -> Result<(), ScanError> {
+    configure_scan_with_retry(|| configure_scan_once(fd, mode), std::thread::sleep)
+}
+
+/// Retry `attempt` on controller-side contention rejections (`Command Disallowed`).
+///
+/// `sleep` is injectable so tests can record backoff without actually sleeping.
+fn configure_scan_with_retry<A, S>(mut attempt: A, mut sleep: S) -> Result<(), ScanError>
+where
+    A: FnMut() -> Result<(), CommandFailure>,
+    S: FnMut(std::time::Duration),
+{
+    for attempt_index in 0..MAX_SCAN_CONFIGURE_ATTEMPTS {
+        match attempt() {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if err.is_contention_rejection()
+                    && attempt_index + 1 < MAX_SCAN_CONFIGURE_ATTEMPTS =>
+            {
+                // Brief rising backoff so concurrent starters stop colliding.
+                sleep(std::time::Duration::from_millis(
+                    10 * (attempt_index as u64 + 1),
+                ));
+            }
+            Err(err) => return Err(err.into_scan_error()),
+        }
+    }
+    unreachable!("the final attempt always returns")
+}
+
+fn configure_scan_once(fd: &HciSocket, mode: ScanMode) -> Result<(), CommandFailure> {
     set_scan_enable_with_duplicates(fd, mode, false, false)?;
     let params = mode.set_params_bytes();
     fd.command_checked(OGF_LE_CTL, mode.set_params_ocf(), &params)?;
-    set_scan_enable_with_duplicates(fd, mode, true, false)?;
-    Ok(())
+    set_scan_enable_with_duplicates(fd, mode, true, false)
 }
 
 /// Enable or disable LE scanning, tolerating "Command Disallowed" when
@@ -449,14 +554,14 @@ fn set_scan_enable_with_duplicates(
     mode: ScanMode,
     enable: bool,
     filter_duplicates: bool,
-) -> Result<(), ScanError> {
+) -> Result<(), CommandFailure> {
     let opcode = hci_opcode(OGF_LE_CTL, mode.enable_ocf());
     let bytes = mode.enable_bytes(enable, filter_duplicates);
-    let (status, _event) = fd.command(OGF_LE_CTL, mode.enable_ocf(), &bytes)?;
+    let (status, _event) = fd
+        .command(OGF_LE_CTL, mode.enable_ocf(), &bytes)
+        .map_err(CommandFailure::Transport)?;
     if !scan_enable_status_ok(enable, status) {
-        return Err(ScanError::Bluetooth(format!(
-            "HCI command {opcode:#06x} failed with status {status:#04x}"
-        )));
+        return Err(CommandFailure::Status { opcode, status });
     }
     Ok(())
 }
@@ -475,7 +580,7 @@ pub(crate) fn configure_le_scan(fd: &HciSocket) -> Result<ScanMode, ScanError> {
 /// The controller's feature set determines which disable command it accepts
 /// (legacy vs extended).
 pub(crate) fn disable_le_scan(fd: &HciSocket, mode: ScanMode) -> Result<(), ScanError> {
-    set_scan_enable_with_duplicates(fd, mode, false, false)
+    set_scan_enable_with_duplicates(fd, mode, false, false).map_err(CommandFailure::into_scan_error)
 }
 
 /// Whether a returned status is acceptable for an LE scan enable/disable
@@ -523,6 +628,166 @@ mod tests {
         assert!(!scan_enable_status_ok(true, HCI_ERR_COMMAND_DISALLOWED));
         // Other errors are never tolerated.
         assert!(!scan_enable_status_ok(false, 0x0f));
+    }
+
+    #[test]
+    fn configure_scan_retries_only_command_disallowed_status() {
+        let contention = CommandFailure::Status {
+            opcode: hci_opcode(OGF_LE_CTL, OCF_LE_SET_SCAN_ENABLE),
+            status: HCI_ERR_COMMAND_DISALLOWED,
+        };
+        assert!(contention.is_contention_rejection());
+
+        let other_status = CommandFailure::Status {
+            opcode: hci_opcode(OGF_LE_CTL, OCF_LE_SET_SCAN_ENABLE),
+            status: 0x0f,
+        };
+        assert!(!other_status.is_contention_rejection());
+
+        let transport = CommandFailure::Transport(ScanError::Bluetooth(
+            "Timed out waiting for HCI command response".to_string(),
+        ));
+        assert!(!transport.is_contention_rejection());
+
+        // The user-facing error is unchanged from the pre-retry formatting.
+        match contention.into_scan_error() {
+            ScanError::Bluetooth(message) => {
+                assert_eq!(message, "HCI command 0x200c failed with status 0x0c");
+            }
+            other => panic!("expected Bluetooth error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn configure_scan_succeeds_on_first_attempt() {
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        let result = configure_scan_with_retry(
+            || {
+                attempts += 1;
+                Ok(())
+            },
+            |d| sleeps.push(d),
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(attempts, 1);
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn configure_scan_retries_after_command_disallowed_then_succeeds() {
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        let result = configure_scan_with_retry(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(CommandFailure::Status {
+                        opcode: hci_opcode(OGF_LE_CTL, OCF_LE_SET_SCAN_ENABLE),
+                        status: HCI_ERR_COMMAND_DISALLOWED,
+                    })
+                } else {
+                    Ok(())
+                }
+            },
+            |d| sleeps.push(d),
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            sleeps,
+            vec![
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_millis(20),
+            ]
+        );
+    }
+
+    #[test]
+    fn configure_scan_exhausts_attempts_on_persistent_command_disallowed() {
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        let err = configure_scan_with_retry(
+            || {
+                attempts += 1;
+                Err(CommandFailure::Status {
+                    opcode: hci_opcode(OGF_LE_CTL, OCF_LE_SET_SCAN_ENABLE),
+                    status: HCI_ERR_COMMAND_DISALLOWED,
+                })
+            },
+            |d| sleeps.push(d),
+        )
+        .unwrap_err();
+
+        assert_eq!(attempts, MAX_SCAN_CONFIGURE_ATTEMPTS);
+        assert_eq!(sleeps.len(), MAX_SCAN_CONFIGURE_ATTEMPTS - 1);
+        assert_eq!(
+            sleeps,
+            vec![
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_millis(20),
+                std::time::Duration::from_millis(30),
+            ]
+        );
+        match err {
+            ScanError::Bluetooth(message) => {
+                assert_eq!(message, "HCI command 0x200c failed with status 0x0c");
+            }
+            other => panic!("expected Bluetooth error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn configure_scan_does_not_retry_non_command_disallowed_status() {
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        let err = configure_scan_with_retry(
+            || {
+                attempts += 1;
+                Err(CommandFailure::Status {
+                    opcode: hci_opcode(OGF_LE_CTL, OCF_LE_SET_SCAN_ENABLE),
+                    status: 0x0f,
+                })
+            },
+            |d| sleeps.push(d),
+        )
+        .unwrap_err();
+
+        assert_eq!(attempts, 1);
+        assert!(sleeps.is_empty());
+        match err {
+            ScanError::Bluetooth(message) => {
+                assert_eq!(message, "HCI command 0x200c failed with status 0x0f");
+            }
+            other => panic!("expected Bluetooth error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn configure_scan_does_not_retry_transport_error() {
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        let err = configure_scan_with_retry(
+            || {
+                attempts += 1;
+                Err(CommandFailure::Transport(ScanError::Bluetooth(
+                    "Timed out waiting for HCI command response".to_string(),
+                )))
+            },
+            |d| sleeps.push(d),
+        )
+        .unwrap_err();
+
+        assert_eq!(attempts, 1);
+        assert!(sleeps.is_empty());
+        match err {
+            ScanError::Bluetooth(message) => {
+                assert_eq!(message, "Timed out waiting for HCI command response");
+            }
+            other => panic!("expected Bluetooth error, got {other:?}"),
+        }
     }
 
     #[test]
@@ -576,5 +841,26 @@ mod tests {
             ScanMode::Extended.enable_ocf(),
             OCF_LE_SET_EXTENDED_SCAN_ENABLE
         );
+    }
+
+    #[test]
+    fn drain_pending_packets_discards_queued_packets_and_stops_when_empty() {
+        use std::os::unix::net::UnixDatagram;
+
+        let (a, b) = UnixDatagram::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+
+        b.send(&[0x01, 0x02, 0x03]).unwrap();
+        b.send(&[0x04, 0x05]).unwrap();
+
+        drain_pending_packets(&a).unwrap();
+
+        // Socket is empty: drain should have consumed everything.
+        let mut buf = [0u8; 16];
+        let err = a.recv(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        // Draining an already-empty socket is also clean.
+        drain_pending_packets(&a).unwrap();
     }
 }
