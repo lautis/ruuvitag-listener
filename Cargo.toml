@@ -42,3 +42,4 @@ opt-level = "s"
 lto = true
 panic = "abort"
 strip = "debuginfo"
+trim-paths = "object"
